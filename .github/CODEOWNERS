@@ -1,6 +1,6 @@
 # Branch protection + required review makes the PR flow a real gate: nobody pushes straight to
 # dev/staging/main, which the tree-hash build identity depends on.
-* @OWNER
-/.github/ @OWNER
-/policy/ @OWNER
-/.trust/ @OWNER
+* @AmirAtias
+/.github/ @AmirAtias
+/policy/ @AmirAtias
+/.trust/ @AmirAtias
