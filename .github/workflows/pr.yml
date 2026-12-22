@@ -1,0 +1,156 @@
+name: PR
+
+on:
+  pull_request:
+    branches: [dev, staging, main]
+
+env:
+  JF_URL: ${{ vars.JF_URL }}
+  PROJECT_KEY: ${{ vars.PROJECT_KEY }}
+  EVIDENCE_KEY_ALIAS: ${{ vars.EVIDENCE_KEY_ALIAS }}
+  IMAGE_NAME: ledger-api
+
+jobs:
+  built-before:
+    name: Built before?
+    runs-on: ubuntu-24.04
+    outputs:
+      tree: ${{ steps.probe.outputs.tree }}
+      built: ${{ steps.probe.outputs.built }}
+      image-path: ${{ steps.probe.outputs.image-path }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: "${{ github.event.pull_request.head.sha }}"
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      - name: Ask the platform
+        id: probe
+        run: bash scripts/ci/identity.sh
+      - name: Show the answer
+        run: |
+          echo "Content (tree): ${{ steps.probe.outputs.tree }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Built before: ${{ steps.probe.outputs.built }}" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    name: Unit tests
+    needs: [built-before]
+    if: needs.built-before.outputs.built != 'true'
+    runs-on: ubuntu-24.04
+    env:
+      NPM_REGISTRY: ${{ vars.JF_URL }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
+      NPM_REGISTRY_PATH: ${{ vars.JF_HOST }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
+      NPM_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: "${{ github.event.pull_request.head.sha }}"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: junit
+          path: reports/junit.xml
+
+  build:
+    name: Build & publish
+    needs: [built-before, test]
+    if: needs.built-before.outputs.built != 'true'
+    runs-on: ubuntu-24.04
+    env:
+      TREE: ${{ needs.built-before.outputs.tree }}
+      NPM_REGISTRY: ${{ vars.JF_URL }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
+      NPM_REGISTRY_PATH: ${{ vars.JF_HOST }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
+      NPM_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+      JFROG_CLI_SIGNING_KEY: ${{ secrets.JFROG_CLI_SIGNING_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: "${{ github.event.pull_request.head.sha }}"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      - name: Name the build
+        run: |
+          source scripts/lib/common.sh; lab_names
+          {
+            echo "IMAGE_TAG=${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+            echo "JF_HOST=${JF_URL#https://}"
+            echo "DOCKER_DEV_LOCAL=${DOCKER_DEV_LOCAL}"
+            echo "JFROG_CLI_BUILD_NAME=${BUILD_NAME}"
+            echo "JFROG_CLI_BUILD_NUMBER=${GITHUB_RUN_NUMBER}"
+            echo "JFROG_CLI_BUILD_PROJECT=${PROJECT_KEY}"
+          } >> "$GITHUB_ENV"
+      - run: npm ci --no-audit --no-fund
+      - name: Build and push the image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+          REGISTRY_USER: ${{ vars.JF_USER }}
+        run: |
+          echo "$REGISTRY_TOKEN" | docker login "$JF_HOST" -u "$REGISTRY_USER" --password-stdin
+          IMAGE="${JF_HOST}/${DOCKER_DEV_LOCAL}/${IMAGE_NAME}:${IMAGE_TAG}"
+          docker build --provenance=false \
+            --build-arg "BASE_IMAGE=${JF_HOST}/${PROJECT_KEY}-docker/node:22-alpine" -t "$IMAGE" .
+          bash scripts/ci/publish-image.sh "$IMAGE"
+          jf rt set-props "${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/" "lab.source.tree=${TREE}"
+          jf rt build-publish
+
+  attest:
+    name: Attest
+    needs: [built-before, test, build]
+    runs-on: ubuntu-24.04
+    env:
+      TREE: ${{ needs.built-before.outputs.tree }}
+      JFROG_CLI_SIGNING_KEY: ${{ secrets.JFROG_CLI_SIGNING_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: "${{ github.event.pull_request.head.sha }}"
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: junit
+          path: reports
+      - name: Attest build identity and unit tests
+        run: |
+          source scripts/lib/common.sh && lab_names
+          IMAGE_PATH="${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+          MANIFEST="${IMAGE_PATH}/manifest.json"
+          bash scripts/ci/build-identity.sh reports/build-identity.json
+          bash scripts/ci/junit-predicate.sh reports/junit.xml reports/unit-test.json
+          bash scripts/ci/attest.sh image "$MANIFEST" build-identity reports/build-identity.json
+          bash scripts/ci/attest.sh image "$MANIFEST" unit-test reports/unit-test.json
+      - name: Summary
+        run: |
+          echo "Build id: $(jq -r .buildId reports/build-identity.json)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Signature verified: $(jq -r .signatureVerified reports/build-identity.json)" >> "$GITHUB_STEP_SUMMARY"
+
+  skipped:
+    name: Build skipped
+    needs: [built-before]
+    if: needs.built-before.outputs.built == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo "Already built, nothing to do" >> "$GITHUB_STEP_SUMMARY"
